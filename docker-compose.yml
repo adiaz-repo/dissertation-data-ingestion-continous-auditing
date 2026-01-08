@@ -1,0 +1,313 @@
+services:
+  kafka:
+    image: apache/kafka:4.1.1
+    container_name: kafka
+    ports:
+      - "9092:9092"   # host access (your laptop) -> localhost:9092
+    environment:
+      # --- KRaft single-node ---
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9091"
+
+      # --- Listeners ---
+      # HOST  -> for your machine on localhost:9092
+      # DOCKER-> for other containers on kafka:9093
+      # CONTROLLER -> internal quorum traffic on kafka:9091
+      KAFKA_LISTENERS: "CONTROLLER://0.0.0.0:9091,HOST://0.0.0.0:9092,DOCKER://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "HOST://localhost:9092,DOCKER://kafka:9093"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,HOST:PLAINTEXT,DOCKER:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "DOCKER"
+
+      # --- Single-node safe defaults ---
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+
+      # --- Broker defaults (optional safety net) ---
+      # (Topic-level config in kafka-init will override for audit-events)
+      KAFKA_LOG_CLEANUP_POLICY: "delete"
+      KAFKA_LOG_RETENTION_BYTES: "-1"
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: "300000"
+      KAFKA_LOG_ROLL_MS: "86400000"
+
+    volumes:
+      - ./kafka-data:/var/lib/kafka/data
+
+    healthcheck:
+      # Probe the broker API via internal listener
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9093 >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    ports:
+      - "8080:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: "local"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka:9093"
+
+    healthcheck:
+      # kafka-ui is Spring Boot; this endpoint is typically available
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  mysql-source:
+    image: mysql:8.0
+    container_name: mysql-source
+    depends_on:
+      kafka-ui:
+        condition: service_healthy
+    ports:
+      - "3308:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: je_audit_origin
+      MYSQL_USER: appuser
+      MYSQL_PASSWORD: apppass
+    command:
+      - "--server-id=1"
+      - "--log-bin=mysql-bin"
+      - "--binlog-format=ROW"
+      - "--binlog-row-image=FULL"
+      - "--gtid-mode=ON"
+      - "--enforce-gtid-consistency=ON"
+    volumes:
+      - ./mysql-source-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -prootpass >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  mysql-dest:
+    image: mysql:8.0
+    container_name: mysql-dest
+    depends_on:
+      kafka-ui:
+        condition: service_healthy
+    ports:
+      - "3307:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: je_audit_destination
+      MYSQL_USER: appuser
+      MYSQL_PASSWORD: apppass
+    volumes:
+      - ./mysql-dest-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -prootpass >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  connect:
+    build:
+      context: ./connect
+    container_name: connect
+    ports:
+      - "8083:8083"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mysql-source:
+        condition: service_healthy
+      mysql-dest:
+        condition: service_healthy
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: "kafka:9093"
+      CONNECT_REST_PORT: "8083"
+
+      CONNECT_REST_ADVERTISED_HOST_NAME: "connect"
+      CONNECT_REST_ADVERTISED_PORT: "8083"
+
+      CONNECT_GROUP_ID: "connect-cluster"
+      CONNECT_CONFIG_STORAGE_TOPIC: "connect-configs"
+      CONNECT_OFFSET_STORAGE_TOPIC: "connect-offsets"
+      CONNECT_STATUS_STORAGE_TOPIC: "connect-status"
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: "1"
+
+      CONNECT_KEY_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_VALUE_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "true"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "true"
+
+      CONNECT_INTERNAL_KEY_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_INTERNAL_VALUE_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+
+      CONNECT_PLUGIN_PATH: "/usr/share/java,/usr/share/confluent-hub-components"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8083/connectors >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  connect-init:
+    image: curlimages/curl:8.6.0
+    container_name: connect-init
+    restart: "no"
+    depends_on:
+      connect:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        set -eux
+
+        echo "Waiting for Kafka Connect REST..."
+        until curl -sf http://connect:8083/connectors >/dev/null; do
+          sleep 2
+        done
+        echo "Kafka Connect REST is up."
+
+        echo "Creating Debezium MySQL source connector..."
+        curl -sS -X PUT "http://connect:8083/connectors/mysql-source-connector/config" \
+          -H "Content-Type: application/json" \
+          -d '{
+            "connector.class":"io.debezium.connector.mysql.MySqlConnector",
+            "database.hostname":"mysql-source",
+            "database.port":"3306",
+            "database.user":"root",
+            "database.password":"rootpass",
+
+            "database.server.id":"184054",
+
+            "topic.prefix":"src",
+            "database.include.list":"je_audit_origin",
+            "schema.history.internal.kafka.bootstrap.servers":"kafka:9093",
+            "schema.history.internal.kafka.topic":"schema-changes.je_audit_origin",
+            "include.schema.changes":"true"
+          }'
+
+        echo "Creating JDBC sink connector to mysql-dest..."
+        curl -sS -X PUT "http://connect:8083/connectors/mysql-dest-sink/config" \
+        -H "Content-Type: application/json" \
+        -d '{
+          "connector.class":"io.confluent.connect.jdbc.JdbcSinkConnector",
+          "connection.url":"jdbc:mysql://mysql-dest:3306/je_audit_destination?useSSL=false&allowPublicKeyRetrieval=true",
+          "connection.user":"root",
+          "connection.password":"rootpass",
+
+          "topics":"src.je_audit_origin.journal_entries",
+
+          "table.name.format":"journal_entries",
+          "auto.create":"false",
+          "auto.evolve":"false",
+
+          "insert.mode":"upsert",
+          "pk.mode":"record_key",
+          "pk.fields":"id",
+          "delete.enabled":"false",
+
+          "transforms":"unwrap",
+          "transforms.unwrap.type":"io.debezium.transforms.ExtractNewRecordState",
+          "transforms.unwrap.drop.tombstones":"true",
+
+          "fields.whitelist":"id,je_id,posting_date,account_number,account_name,account_type,debit_credit,amount,description,created_by,source_system"
+        }'
+
+        echo "Connect init complete."
+
+  mysql-init:
+    image: mysql:8.0
+    container_name: mysql-init
+    restart: "no"
+    depends_on:
+      mysql-source:
+        condition: service_healthy
+      mysql-dest:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    environment:
+      MYSQL_PWD: rootpass
+    command:
+      - |
+        set -eux
+
+        echo "mysql-init: waiting for mysql-source..."
+        until mysqladmin ping -h mysql-source -uroot --silent; do sleep 2; done
+        echo "mysql-init: mysql-source is up"
+
+        echo "mysql-init: waiting for mysql-dest..."
+        until mysqladmin ping -h mysql-dest -uroot --silent; do sleep 2; done
+        echo "mysql-init: mysql-dest is up"
+
+        echo "mysql-init: creating schema/table on SOURCE..."
+        mysql --protocol=tcp -h mysql-source -uroot -e "
+          CREATE DATABASE IF NOT EXISTS je_audit_origin;
+          USE je_audit_origin;
+          CREATE TABLE journal_entries (
+            id             BIGINT AUTO_INCREMENT PRIMARY KEY,
+            je_id          BIGINT       NOT NULL,
+            posting_date   TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            account_number VARCHAR(20)  NOT NULL,
+            account_name   VARCHAR(90) NOT NULL,
+            account_type   VARCHAR(50)  NOT NULL,
+            debit_credit   CHAR(1)      NOT NULL,
+            amount         DECIMAL(15,2) NOT NULL,
+            description    VARCHAR(500) NOT NULL,
+            created_by     VARCHAR(100) NOT NULL,
+            source_system  VARCHAR(50)  NOT NULL
+          );
+        "
+
+        echo "mysql-init: creating schema/table on DEST..."
+        mysql --protocol=tcp -h mysql-dest -uroot -e "
+          CREATE DATABASE IF NOT EXISTS je_audit_destination;
+          USE je_audit_destination;
+          CREATE TABLE journal_entries (
+            id             BIGINT AUTO_INCREMENT PRIMARY KEY,
+            je_id          BIGINT       NOT NULL,
+            posting_date   VARCHAR(20)  NOT NULL,
+            account_number VARCHAR(20)  NOT NULL,
+            account_name   VARCHAR(90) NOT NULL,
+            account_type   VARCHAR(50)  NOT NULL,
+            debit_credit   CHAR(1)      NOT NULL,
+            amount         DECIMAL(15,2) NOT NULL,
+            description    VARCHAR(500) NOT NULL,
+            created_by     VARCHAR(100) NOT NULL,
+            created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            source_system  VARCHAR(50)  NOT NULL
+          );
+        "
+
+        echo "mysql-init: verifying..."
+        mysql --protocol=tcp -h mysql-source -uroot -e "SHOW TABLES FROM je_audit_origin;"
+        mysql --protocol=tcp -h mysql-dest   -uroot -e "SHOW TABLES FROM je_audit_destination;"
+
+        echo "mysql-init: done"
+
+  phpmyadmin:
+    image: phpmyadmin:latest
+    container_name: phpmyadmin
+    ports:
+      - "8081:80"
+    environment:
+      # Connect to multiple MySQL servers (comma-separated)
+      PMA_HOSTS: "mysql-source,mysql-dest"
+      PMA_PORTS: "3306,3306"
+      PMA_USER: "root"
+      PMA_PASSWORD: "rootpass"
+      UPLOAD_LIMIT: "256M"
+    depends_on:
+      mysql-source:
+        condition: service_healthy
+      mysql-dest:
+        condition: service_healthy
